@@ -2,4 +2,3 @@
 *.db
 .env/
 .idea/
-.env
