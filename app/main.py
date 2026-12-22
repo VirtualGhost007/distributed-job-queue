@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.database import Base, SessionLocal, engine, get_db
 from app.models import Job
-from app.schemas import JobCreate
+from app.schemas import JobCreate, JobResponse
 
 Base.metadata.create_all(bind=engine)
 
@@ -102,19 +102,19 @@ def worker_loop():
 
 threading.Thread(target=worker_loop, daemon=True).start()
 
-@app.get('/jobs/dlq')
+@app.get('/jobs/dlq', response_model=list[JobResponse])
 def get_dlq(db: Session = Depends(get_db)):
     return db.scalars(select(Job).where(Job.status == 'dead').order_by(Job.id)).all()
 
 
-@app.get('/jobs/{job_id}')
+@app.get('/jobs/{job_id}', response_model=JobResponse)
 def get_job(job_id: int, db: Session = Depends(get_db)):
     job = db.get(Job, job_id)
     if not job:
         raise HTTPException(404, 'Job not found')
     return job
 
-@app.post('/jobs/{job_id}/retry')
+@app.post('/jobs/{job_id}/retry', response_model=JobResponse)
 def replay_dead_job(job_id: int, db: Session = Depends(get_db)):
     job = db.get(Job, job_id)
     if not job:
@@ -131,11 +131,10 @@ def replay_dead_job(job_id: int, db: Session = Depends(get_db)):
     with lock:
         q.append(job.id)
 
-
     return job
 
 
-@app.post('/jobs', status_code=201)
+@app.post('/jobs', status_code=201, response_model=JobResponse)
 def create_job(job: JobCreate, db: Session = Depends(get_db)):
     if job.task not in TASKS:
         raise HTTPException(400, f"Unknown Task: {job.task}")
