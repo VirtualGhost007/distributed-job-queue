@@ -1,25 +1,22 @@
 import heapq
 import random
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from collections import deque
-from pydantic import BaseModel, Field
 import time
 import threading
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-class JobCreate(BaseModel):
-    task: str
-    payload: dict = {}
-    delayed_seconds: float = Field(default=0, ge=0)
-    max_retries: int = Field(default=3, ge=0)
+from app.database import Base, SessionLocal, engine, get_db
+from app.models import Job
+from app.schemas import JobCreate
 
+Base.metadata.create_all(bind=engine)
 
-app = FastAPI()
-jobs = {}
+app = FastAPI(title='Distributed Job Queue')
 q = deque()
-counter = 0
 lock = threading.Lock()
 delayed_heap = []
-dlq = []
 
 
 def send_email(payload):
@@ -45,104 +42,121 @@ TASKS = {
 def worker_loop():
     while True:
         job_id = None
+        due_ids = []
         with lock:
             while delayed_heap and time.time() >= delayed_heap[0][0]:
                 ready, _id = heapq.heappop(delayed_heap)
-                jobs[_id]['status'] = 'pending'
+                due_ids.append(_id)
                 q.append(_id)
             if q:
                 job_id = q.popleft()
+
+        if due_ids:
+            with SessionLocal() as db:
+                for did in due_ids:
+                    due_job = db.get(Job, did)
+                    if due_job and due_job.status in ('scheduled', 'retrying'):
+                        due_job.status = 'pending'
+                db.commit()
 
         if job_id is None:
             time.sleep(0.5)
             continue
 
-        with lock:
-            jobs[job_id]['status'] = 'running'
-            task_name = jobs[job_id]['task']
-            payload = jobs[job_id]['payload']
+        with SessionLocal() as db:
+            job = db.get(Job, job_id)
+            if not job:
+                continue
+            job.status = 'running'
+            task_name = job.task
+            payload = job.payload
+            db.commit()
 
         try:
             result = TASKS[task_name](payload)
-            with lock:
-                jobs[job_id]['status'] = 'completed'
-                jobs[job_id]['result'] = result
-                jobs[job_id]['error'] = None
-        except Exception as exc:
-            with lock:
-                jobs[job_id]['attempts'] += 1
-                attempts = jobs[job_id]['attempts']
-                jobs[job_id]['error'] = str(exc)
-                max_retries = jobs[job_id]['max_retries']
+            with SessionLocal() as db:
+                if job:
+                    job = db.get(Job, job_id)
+                    job.status = 'completed'
+                    job.result = result
+                    job.error = None
+                    db.commit()
 
-                if attempts <= max_retries:
-                    backoff = 2 ** attempts
-                    jobs[job_id]['status'] = 'retrying'
-                    heapq.heappush(delayed_heap, (time.time() + backoff, job_id))
+        except Exception as exc:
+            with SessionLocal() as db:
+                job = db.get(Job, job_id)
+                if job:
+                    job.attempts += 1
+                    job.error = str(exc)
+
+                if job.attempts <= job.max_retries:
+                    backoff = 2 ** job.attempts
+                    job.status = 'retrying'
+                    db.commit()
+                    with lock:
+                        heapq.heappush(delayed_heap, (time.time() + backoff, job_id))
                 else:
-                    jobs[job_id]['status'] = 'dead'
-                    dlq.append(job_id)
+                    job.status = 'dead'
+                    db.commit()
 
 
 threading.Thread(target=worker_loop, daemon=True).start()
 
 @app.get('/jobs/dlq')
-def get_dlq():
-    with lock:
-        return {'count': len(dlq), 'jobs': [jobs[jid] for jid in dlq]}
+def get_dlq(db: Session = Depends(get_db)):
+    return db.scalars(select(Job).where(Job.status == 'dead').order_by(Job.id)).all()
 
 
 @app.get('/jobs/{job_id}')
-def get_job(job_id: int):
-    if job_id not in jobs:
+def get_job(job_id: int, db: Session = Depends(get_db)):
+    job = db.get(Job, job_id)
+    if not job:
         raise HTTPException(404, 'Job not found')
-    return jobs[job_id]
+    return job
 
 @app.post('/jobs/{job_id}/retry')
-def replay_dead_job(job_id: int):
+def replay_dead_job(job_id: int, db: Session = Depends(get_db)):
+    job = db.get(Job, job_id)
+    if not job:
+        raise HTTPException(404, 'Job not found')
+    if job.status != 'dead':
+        raise HTTPException(400, f'Job is "{job.status}", not "dead"')
+
+    job.status = 'pending'
+    job.attempts = 0
+    job.error = None
+    db.commit()
+    db.refresh(job)
+
     with lock:
-        if job_id not in jobs:
-            raise HTTPException(404, 'Job not found')
-        if jobs[job_id]['status'] != 'dead':
-            raise HTTPException(400, f'Job is "{jobs[job_id]['status']}", not "dead"')
+        q.append(job.id)
 
-        dlq.remove(job_id)
-        jobs[job_id]['status'] = 'pending'
-        jobs[job_id]['attempts'] = 0
-        jobs[job_id]['error'] = None
-        q.append(job_id)
 
-    return {'job_id': job_id, 'status': 'pending'}
-
+    return job
 
 
 @app.post('/jobs', status_code=201)
-def create_job(job: JobCreate):
-    global counter
+def create_job(job: JobCreate, db: Session = Depends(get_db)):
     if job.task not in TASKS:
         raise HTTPException(400, f"Unknown Task: {job.task}")
 
+    status = 'scheduled' if job.delayed_seconds > 0 else 'pending'
+
+    db_job = Job(
+        task=job.task,
+        payload=job.payload,
+        delayed_seconds=job.delayed_seconds,
+        max_retries=job.max_retries,
+        status=status
+    )
+    db.add(db_job)
+    db.commit()
+    db.refresh(db_job)
+
     with lock:
-        status = 'pending'
-        counter += 1
-        job_id = counter
-        if job.delayed_seconds > 0:
-            heapq.heappush(delayed_heap, (time.time() + job.delayed_seconds, job_id))
-            status = 'scheduled'
+        if status == 'scheduled':
+            heapq.heappush(delayed_heap, (time.time() + job.delayed_seconds, db_job.id))
+        else:
+            q.append(db_job.id)
 
-        jobs[job_id] = {
-            'job_id': job_id,
-            'task': job.task,
-            'payload': job.payload,
-            'delayed_seconds': job.delayed_seconds,
-            'attempts': 0,
-            'max_retries': job.max_retries,
-            'status': status,
-            'result': None,
-            'error': None,
-        }
-
-        if status == 'pending':
-            q.append(job_id)
-
-    return {'job_id': job_id, 'status': status}
+    return db_job
